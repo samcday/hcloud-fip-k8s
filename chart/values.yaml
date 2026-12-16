@@ -93,6 +93,8 @@ floatingIP:
   label: # node-role.kubernetes.io/egress
   setupAnnotation: # hcloud-fip-k8s.samcday.com/egress
   jobNamespace: "{{ tpl .Values.namespace . }}"
+  # How often the hcloud API is polled for floating IP changes, in seconds. Node changes still trigger at once.
+  interval: 15
   setupJob:
     ttlSecondsAfterFinished: 3600
     template:

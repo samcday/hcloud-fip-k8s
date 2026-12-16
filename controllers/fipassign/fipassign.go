@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/hetznercloud/hcloud-go/hcloud"
@@ -43,6 +46,34 @@ type Reconciler struct {
 	// Outbound API calls to hcloud API are rate limited.
 	limit    flowcontrol.RateLimiter
 	recorder record.EventRecorder
+}
+
+// defaultInterval is how often the hcloud API is polled when floatingIP.interval is not set.
+const defaultInterval = 15 * time.Second
+
+// nodeChanged drops Node updates that cannot change a floating IP assignment. Without it, every kubelet status
+// update triggers a call to the hcloud API.
+var nodeChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldNode, ok := e.ObjectOld.(*corev1.Node)
+		newNode, ok2 := e.ObjectNew.(*corev1.Node)
+		if !ok || !ok2 {
+			return true
+		}
+		return oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
+			oldNode.Spec.ProviderID != newNode.Spec.ProviderID ||
+			nodeReady(oldNode) != nodeReady(newNode) ||
+			!reflect.DeepEqual(oldNode.Labels, newNode.Labels)
+	},
+}
+
+func nodeReady(node *corev1.Node) bool {
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
@@ -241,13 +272,6 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.limit = flowcontrol.NewTokenBucketRateLimiter(1, 3)
 	r.recorder = mgr.GetEventRecorderFor("fipassign")
 
-	preds := []predicate.Predicate{
-		predicate.Or(
-			predicate.LabelChangedPredicate{},
-			predicate.GenerationChangedPredicate{},
-		),
-	}
-
 	if r.FloatingIP.Selector == "" {
 		return errors.New("floating IP selector not specified, refusing to start")
 	} else {
@@ -261,11 +285,6 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		if err != nil {
 			return err
 		}
-		pred, err := predicate.LabelSelectorPredicate(*r.FloatingIP.NodeSelector)
-		if err != nil {
-			return err
-		}
-		preds = append(preds, pred)
 	}
 
 	// Init the reconciliation loop for hcloud floating IPs.
@@ -296,10 +315,15 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 	// This pumps the floating IP reconcile loop on a regular basis.
+	interval := defaultInterval
+	if r.FloatingIP.Interval > 0 {
+		interval = time.Duration(r.FloatingIP.Interval) * time.Second
+	}
+	log.Info("polling floating IPs", "interval", interval.String())
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		wait.JitterUntilWithContext(ctx, func(ctx context.Context) {
 			r.work <- 0
-		}, 15*time.Second, 0.5, true)
+		}, interval, 0.5, true)
 		return nil
 	})); err != nil {
 		return err
@@ -320,7 +344,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	return ctrl.
 		NewControllerManagedBy(mgr).
-		For(&corev1.Node{} /*, builder.WithPredicates(preds...)*/).
+		For(&corev1.Node{}, builder.WithPredicates(nodeChanged)).
 		Complete(r)
 }
 
