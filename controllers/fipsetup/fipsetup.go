@@ -3,6 +3,7 @@ package fipsetup
 import (
 	"context"
 	"crypto/md5"
+	stderrors "errors"
 	"fmt"
 
 	"github.com/samcday/hcloud-fip-k8s/api/v1alpha1"
@@ -14,6 +15,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -38,6 +40,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	assignedFIP, isAssigned := node.Labels[r.Config.FloatingIP.Label]
 	configuredFIP, isConfigured := node.Annotations[r.Config.FloatingIP.SetupAnnotation]
+	bootID := node.Status.NodeInfo.BootID
+
+	if isConfigured && isAssigned && assignedFIP == configuredFIP && bootID != "" && node.Annotations[r.bootAnnotation()] != bootID {
+		// The Node has booted since setup ran (or setup predates this check), so the address is gone from the host.
+		// Dropping the annotation makes the next reconcile run setup again.
+		log.Info("Node boot ID changed, re-running setup", "node", node.Name, "ip", assignedFIP)
+		return reconcile.Result{}, r.setAnnotation(ctx, node, "")
+	}
 
 	if isConfigured && (!isAssigned || assignedFIP != configuredFIP) {
 		setupJob, err := r.getJob(ctx, "setup", &node, configuredFIP)
@@ -84,6 +94,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			}
 		}
 
+		if setupJob != nil && bootID != "" && setupJob.Annotations[r.bootAnnotation()] != bootID {
+			// This Job ran before the Node's last boot, its result says nothing about the host now.
+			// Its deletion triggers another reconcile, which creates a fresh one.
+			return reconcile.Result{}, r.deleteJob(ctx, setupJob)
+		}
+
 		if setupJob == nil {
 			return reconcile.Result{}, r.createJob(ctx, "setup", assignedFIP, &node, &r.FloatingIP.SetupJob)
 		}
@@ -126,10 +142,12 @@ func (r *Reconciler) getJob(ctx context.Context, jobType string, node *corev1.No
 func (r *Reconciler) createJob(ctx context.Context, jobType string, fip string, node *corev1.Node, jobSpec *batchv1.JobSpec) error {
 	job := batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: r.FloatingIP.JobNamespace,
-			Name:      r.getJobName(jobType, fip, node),
+			Namespace:   r.FloatingIP.JobNamespace,
+			Name:        r.getJobName(jobType, fip, node),
+			Annotations: map[string]string{r.bootAnnotation(): node.Status.NodeInfo.BootID},
 		},
-		Spec: *jobSpec,
+		// A copy, so the env vars added below don't pile up in the shared config.
+		Spec: *jobSpec.DeepCopy(),
 	}
 	job.Spec.Template.Spec.NodeName = node.Name
 	job.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyOnFailure
@@ -144,8 +162,8 @@ func (r *Reconciler) createJob(ctx context.Context, jobType string, fip string, 
 				Value: fip,
 			})
 	}
-	for i := range jobSpec.Template.Spec.InitContainers {
-		jobSpec.Template.Spec.InitContainers[i].Env = append(jobSpec.Template.Spec.InitContainers[i].Env,
+	for i := range job.Spec.Template.Spec.InitContainers {
+		job.Spec.Template.Spec.InitContainers[i].Env = append(job.Spec.Template.Spec.InitContainers[i].Env,
 			corev1.EnvVar{
 				Name:  "JOB_TYPE",
 				Value: jobType,
@@ -180,10 +198,15 @@ func (r *Reconciler) deleteJob(ctx context.Context, job *batchv1.Job) error {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.FloatingIP.Label == "" || r.FloatingIP.SetupAnnotation == "" || r.FloatingIP.JobNamespace == "" {
+		return stderrors.New("floating IP label, setupAnnotation and jobNamespace must be specified, refusing to start")
+	}
+
 	preds := []predicate.Predicate{
 		predicate.Or(
 			predicate.AnnotationChangedPredicate{},
 			predicate.LabelChangedPredicate{},
+			bootChanged,
 		),
 	}
 
@@ -202,12 +225,31 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
+// bootChanged lets a reboot through, so that setup runs again for the addresses the Node lost.
+var bootChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldNode, ok := e.ObjectOld.(*corev1.Node)
+		newNode, ok2 := e.ObjectNew.(*corev1.Node)
+		return ok && ok2 && oldNode.Status.NodeInfo.BootID != newNode.Status.NodeInfo.BootID
+	},
+}
+
+// bootAnnotation is the annotation recording the Node boot ID that setup ran in, on both Nodes and setup Jobs.
+func (r *Reconciler) bootAnnotation() string {
+	return r.FloatingIP.SetupAnnotation + "-boot-id"
+}
+
 func (r *Reconciler) setAnnotation(ctx context.Context, node corev1.Node, fip string) error {
 	patch := client.MergeFrom(node.DeepCopy())
 	if fip != "" {
+		if node.Annotations == nil {
+			node.Annotations = map[string]string{}
+		}
 		node.Annotations[r.FloatingIP.SetupAnnotation] = fip
+		node.Annotations[r.bootAnnotation()] = node.Status.NodeInfo.BootID
 	} else {
 		delete(node.Annotations, r.FloatingIP.SetupAnnotation)
+		delete(node.Annotations, r.bootAnnotation())
 	}
 	err := r.Patch(ctx, &node, patch)
 	if err != nil {

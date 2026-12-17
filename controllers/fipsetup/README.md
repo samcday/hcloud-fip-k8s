@@ -5,3 +5,6 @@ whenever the Node loses or changes its label, a tear down Job for the previous v
 complete before any subsequent setup Jobs can begin, and vice versa.
 
 The Jobs that are run target the Node with a fixed nodeSelector, and thus will schedule successfully on cordoned Nodes.
+
+The address a setup Job configures does not survive a reboot. The Node's boot ID is recorded next to the setup annotation
+(`<setupAnnotation>-boot-id`), and when it changes the setup Job is run again.
