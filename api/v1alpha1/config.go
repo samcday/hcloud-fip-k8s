@@ -19,7 +19,7 @@ type Config struct {
 
 type HCloud struct {
 	// Token is a token for the Hetzner Cloud API, HCLOUD_TOKEN overrides this, if set
-	Token    string `json:"token,omitempty""`
+	Token    string `json:"token,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
 	// PollInterval is the interval in milliseconds to poll the hcloud API for action progress
 	// see https://pkg.go.dev/github.com/hetznercloud/hcloud-go/hcloud?#WithPollInterval
