@@ -24,23 +24,7 @@ if [[ -z "${E2E_SELECTOR}" ]]; then
 fi
 
 if command -v hcloud >/dev/null 2>&1; then
-  fip_json="$(hcloud floating-ip list -l "${E2E_SELECTOR}" -o json 2>/dev/null || true)"
-  if [[ -z "${fip_json}" ]]; then
-    fip_json="[]"
-  fi
-  ids="$(printf '%s' "${fip_json}" | python - <<'PY'
-import json
-import sys
-
-raw = sys.stdin.read().strip()
-if not raw:
-    print("")
-    sys.exit(0)
-data = json.loads(raw)
-ids = [str(item.get("id")) for item in data if item.get("id") is not None]
-print("\n".join(ids))
-PY
-)"
+  ids="$(hcloud floating-ip list -l "${E2E_SELECTOR}" -o noheader -o columns=id 2>/dev/null || true)"
   if [[ -n "${ids}" ]]; then
     while IFS= read -r id; do
       if [[ -n "${id}" ]]; then
