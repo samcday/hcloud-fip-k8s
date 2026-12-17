@@ -258,7 +258,7 @@ func (r *Reconciler) setAnnotation(ctx context.Context, node corev1.Node, fip st
 	if fip != "" {
 		log.Info("setup complete, annotated Node", "node", node.Name, "ip", fip)
 	} else {
-		log.Info("teardown complete, removed annotation from Node", "node", node.Name)
+		log.Info("removed setup annotation from Node", "node", node.Name)
 	}
 	return nil
 }
