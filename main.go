@@ -26,7 +26,8 @@ import (
 // leaderelection needs this RBAC
 // +kubebuilder:rbac:namespace="{{tpl .Values.namespace .}}",groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:namespace="{{tpl .Values.namespace .}}",groups="coordination.k8s.io",resources=leases,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:namespace="{{tpl .Values.namespace .}}",groups="",resources=events,verbs=create;patch
+// Events are recorded on Nodes, which are cluster-scoped, so they land in the default namespace.
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 var (
 	scheme   = runtime.NewScheme()
