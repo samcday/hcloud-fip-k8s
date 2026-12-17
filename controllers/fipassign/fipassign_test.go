@@ -119,6 +119,12 @@ func TestReconcileFloatingIPs(t *testing.T) {
 		wantAssigns map[string]int
 		wantLabels  map[string]string // node name -> label value
 	}{
+		"holder not ready fails over": {
+			nodes:       []client.Object{node("a", 1, false, "1.1.1.1"), node("b", 2, true, "")},
+			fips:        []map[string]interface{}{fip(10, "1.1.1.1", "ipv4", 1)},
+			wantAssigns: map[string]int{"10": 2},
+			wantLabels:  map[string]string{"a": "", "b": "1.1.1.1"},
+		},
 		"cordoned holder loses the IP": {
 			nodes:       []client.Object{cordoned(node("a", 1, true, "1.1.1.1")), node("b", 2, true, "")},
 			fips:        []map[string]interface{}{fip(10, "1.1.1.1", "ipv4", 1)},

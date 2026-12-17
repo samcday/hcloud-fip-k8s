@@ -11,7 +11,7 @@ It does this by regularly requesting the current status of floating IPs from the
 Each matching floating IP is assigned to a random Node if it is either:
 
 1. unassigned
-2. assigned to a matching *unschedulable* Node
+2. assigned to a matching Node that is *unschedulable* or not *Ready*
 3. assigned to a matching Node which has a differing label
 
 A floating IP assigned to a Node outside the node selector, or to a server that is not a Node of this cluster, is left alone.
