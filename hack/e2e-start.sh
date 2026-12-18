@@ -72,6 +72,7 @@ EOF
 
 cat >"${E2E_CONFIG}" <<EOF
 ---
+config_format_version: 1
 hetzner_token: ${HCLOUD_TOKEN}
 cluster_name: ${E2E_CLUSTER_NAME}
 k3s_version: v1.35.0+k3s1
