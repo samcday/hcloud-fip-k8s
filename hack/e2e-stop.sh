@@ -50,4 +50,12 @@ if [[ -n "${left}" ]]; then
   echo "floating IPs left behind: ${left}" >&2
   exit 1
 fi
+
+# Earlier runs may have left floating IPs behind (failed cleanup, cancelled jobs). Remove the unassigned ones that are at
+# least an hour old; a younger one may belong to a run that is still starting.
+hcloud floating-ip list -l e2e-run -o noheader -o columns=id,server,age | while read -r id server age; do
+  if [[ "${server}" == "-" && "${age}" =~ [hd]$ ]]; then
+    hcloud floating-ip delete "${id}" || true
+  fi
+done
 exit "${rc}"
