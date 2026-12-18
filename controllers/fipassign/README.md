@@ -26,3 +26,9 @@ The label is removed from a particular Node if ALL of the following conditions a
 
 * The floating IP has a currently valid assignment, i.e assigned to some matching Node, which is labelled.
 * The valid assignment is not for the Node.
+
+Each assignment is recorded as a `FloatingIPAssigned` event on the Node. Events on Nodes are stored in the `default` namespace:
+
+```sh
+kubectl get events -n default --field-selector reason=FloatingIPAssigned
+```
