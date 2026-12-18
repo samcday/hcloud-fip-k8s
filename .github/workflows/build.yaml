@@ -29,6 +29,10 @@ jobs:
           curl -fsSL -o /usr/local/bin/hetzner-k3s \
             https://github.com/vitobotta/hetzner-k3s/releases/latest/download/hetzner-k3s-linux-amd64
           chmod +x /usr/local/bin/hetzner-k3s
+      - name: Install hcloud CLI
+        run: |
+          curl -fsSL https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz \
+            | tar -xz -C /usr/local/bin hcloud
       - name: Build e2e image
         run: |
           docker build -t ghcr.io/samcday/hcloud-fip-k8s:${{ github.sha }} .
@@ -37,6 +41,8 @@ jobs:
         env:
           E2E_RUN: "1"
           HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          # hetzner-k3s asks the GitHub API for k3s releases; without a token the shared runner address is rate limited.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           E2E_CLUSTER_NAME: hcloud-fip-k8s-e2e-${{ github.run_id }}
           E2E_IMAGE_REPO: ghcr.io/samcday/hcloud-fip-k8s
           E2E_IMAGE_TAG: ${{ github.sha }}
