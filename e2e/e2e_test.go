@@ -84,6 +84,25 @@ func TestFloatingIPAssignment(t *testing.T) {
 		nodeName := waitForAssignment(assignCtx, t, kubeClient, hcloudClient, fip.ID, cfg.labelKey, "")
 		assignCancel()
 		assignments[fip.ID] = nodeName
+
+		// Events on Nodes land in the default namespace. This fails if the controller is not allowed to create them.
+		eventCtx, eventCancel := context.WithTimeout(ctx, cfg.timeout)
+		err := poll(eventCtx, func() (bool, error) {
+			events, err := kubeClient.CoreV1().Events(metav1.NamespaceDefault).List(eventCtx, metav1.ListOptions{FieldSelector: "reason=FloatingIPAssigned"})
+			if err != nil {
+				return false, err
+			}
+			for _, event := range events.Items {
+				if strings.Contains(event.Message, fip.IP.String()) {
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+		eventCancel()
+		if err != nil {
+			t.Fatalf("no FloatingIPAssigned event for %s: %v", fip.IP.String(), err)
+		}
 	}
 
 	clearStaleLabels(ctx, t, kubeClient, cfg.labelKey, fips)
