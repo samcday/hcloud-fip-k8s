@@ -13,6 +13,7 @@ import (
 	"github.com/hetznercloud/hcloud-go/hcloud"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -627,15 +628,9 @@ func assertSingleLabel(nodes []corev1.Node, labelKey, labelValue string) error {
 }
 
 func setNodeUnschedulable(ctx context.Context, client *kubernetes.Clientset, nodeName string, unschedulable bool) error {
-	node, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if node.Spec.Unschedulable == unschedulable {
-		return nil
-	}
-	node.Spec.Unschedulable = unschedulable
-	_, err = client.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+	// A patch, not get+update: the controllers write to the Node at the same time, and an update then fails with a conflict.
+	patch := fmt.Sprintf(`{"spec":{"unschedulable":%t}}`, unschedulable)
+	_, err := client.CoreV1().Nodes().Patch(ctx, nodeName, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 	return err
 }
 
