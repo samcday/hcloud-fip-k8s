@@ -156,7 +156,7 @@ config: |-
   metrics:
     bindAddress: :{{ .Values.metrics.port }}
   leaderElection:
-    leaderElect: {{ gt (int .Values.replicas) 1 }}
+    leaderElect: {{ gt (int .Values.replicaCount) 1 }}
     resourceName: {{ include "hcloud-fip-k8s.fullname" . }}
     resourceNamespace: "{{ tpl .Values.namespace . }}"
     leaseDuration: "{{ .Values.leaderElection.leaseDuration }}s"
