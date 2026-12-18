@@ -36,7 +36,8 @@ type FloatingIP struct {
 	SetupAnnotation string                `json:"setupAnnotation,omitempty"`
 	SetupJob        batchv1.JobSpec       `json:"setupJob,omitempty"`
 	TeardownJob     batchv1.JobSpec       `json:"teardownJob,omitempty"`
-	Interval        int                   `json:"interval,omitempty"`
+	// Interval is the interval in seconds to poll the hcloud API for floating IP changes. Defaults to 15.
+	Interval int `json:"interval,omitempty"`
 }
 
 func init() {
