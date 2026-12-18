@@ -344,8 +344,9 @@ func nodeLocation(ctx context.Context, t *testing.T, client *hcloud.Client, serv
 		t.Logf("failed to fetch server %d: %v", serverID, err)
 		return nil
 	}
-	if server == nil || server.Datacenter == nil || server.Datacenter.Location == nil {
-		t.Logf("server %d missing datacenter/location info; creating floating IP without a home location", serverID)
+	// The hcloud API no longer returns a server's datacenter, and hcloud-go v1 then yields an empty Location.
+	if server == nil || server.Datacenter == nil || server.Datacenter.Location == nil || server.Datacenter.Location.Name == "" {
+		t.Logf("server %d has no datacenter/location info; falling back to the Node region label", serverID)
 		return nil
 	}
 	return server.Datacenter.Location
