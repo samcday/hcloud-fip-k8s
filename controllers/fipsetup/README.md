@@ -8,3 +8,6 @@ The Jobs that are run target the Node with a fixed nodeSelector, and thus will s
 
 The address a setup Job configures does not survive a reboot. The Node's boot ID is recorded next to the setup annotation
 (`<setupAnnotation>-boot-id`), and when it changes the setup Job is run again.
+
+Jobs are created in the configured job namespace and are named `fip-<setup|teardown>-<address>-<hash of the Node name>`,
+with the dots of the address replaced by dashes, for example `fip-setup-203-0-113-7-1a2b3c4d`.

@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	stderrors "errors"
 	"fmt"
+	"strings"
 
 	"github.com/samcday/hcloud-fip-k8s/api/v1alpha1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -120,7 +121,8 @@ func (r *Reconciler) hashNodeName(nodeName string) string {
 }
 
 func (r *Reconciler) getJobName(jobType string, fip string, node *corev1.Node) string {
-	name := fmt.Sprintf("fip-%s-%s-%s", jobType, fip, r.hashNodeName(node.Name))
+	// Dots in a Job name make the API server warn, because the name ends up in Pod names and hostnames.
+	name := fmt.Sprintf("fip-%s-%s-%s", jobType, strings.ReplaceAll(fip, ".", "-"), r.hashNodeName(node.Name))
 	if len(name) > 63 {
 		return name[:63]
 	}

@@ -2,6 +2,7 @@ package fipsetup
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -31,6 +32,9 @@ func TestSetupRunsAgainAfterReboot(t *testing.T) {
 		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{BootID: "boot-2"}},
 	}
 	jobKey := types.NamespacedName{Namespace: ns, Name: r.getJobName("setup", fip, node)}
+	if strings.Contains(jobKey.Name, ".") {
+		t.Fatalf("job name %q contains a dot", jobKey.Name)
+	}
 	oldJob := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: jobKey.Name, Annotations: map[string]string{r.bootAnnotation(): "boot-1"}},
 		Status:     batchv1.JobStatus{Succeeded: 1},
