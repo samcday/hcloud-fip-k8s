@@ -133,8 +133,8 @@ func (r *Reconciler) reconcileFloatingIP(ctx context.Context, fip *hcloud.Floati
 		// A Node outside the node selector is treated like any other hcloud server: the assignment is left alone.
 		if node != nil && (r.nodeSelector == nil || r.nodeSelector.Matches(labels.Set(node.Labels))) {
 			val, hasLabel := node.Labels[r.FloatingIP.Label]
-			if node.Spec.Unschedulable || (hasLabel && val != addr) || (!hasLabel && taken[node.Name]) {
-				// Node is cordoned or holds a different IP. We should reassign the floating IP elsewhere.
+			if !usable(node) || (hasLabel && val != addr) || (!hasLabel && taken[node.Name]) {
+				// Node is cordoned, not Ready, or holds a different IP. We should reassign the floating IP elsewhere.
 				needsAssign = true
 			} else if !hasLabel {
 				// Node doesn't have the label, but should.
