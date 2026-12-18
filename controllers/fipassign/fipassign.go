@@ -12,6 +12,7 @@ import (
 	"github.com/samcday/hcloud-fip-k8s/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/flowcontrol"
@@ -76,9 +77,23 @@ func nodeReady(node *corev1.Node) bool {
 	return false
 }
 
+// usable reports whether a Node may hold a floating IP.
+func usable(node *corev1.Node) bool {
+	return !node.Spec.Unschedulable && nodeReady(node)
+}
+
 func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	r.work <- 0
+	r.trigger()
 	return reconcile.Result{}, nil
+}
+
+// trigger wakes up the floating IP loop. Requests made while a pass is running collapse into one follow-up pass,
+// so a burst of Node events (e.g. on startup) costs at most two calls to the hcloud API.
+func (r *Reconciler) trigger() {
+	select {
+	case r.work <- 0:
+	default:
+	}
 }
 
 func (r *Reconciler) reconcileFloatingIPs(ctx context.Context) error {
@@ -87,122 +102,145 @@ func (r *Reconciler) reconcileFloatingIPs(ctx context.Context) error {
 		return err
 	}
 
+	// Nodes chosen in this pass. The cache lags behind our own label patches, so later IPs must not pick them again.
+	taken := map[string]bool{}
+	var errs []error
 	for _, fip := range fips {
-		addr := fip.IP.String()
-		var chosenNode *corev1.Node
-		// The floating IP is automatically assumed to need assignment, if it's not already assigned.
-		needsAssign := fip.Server == nil
-		if fip.Server != nil {
-			var nodes corev1.NodeList
-			if err := r.List(ctx, &nodes, client.MatchingFields{"spec.hcloudID": strconv.Itoa(fip.Server.ID)}); err != nil {
-				return err
-			}
-			if len(nodes.Items) > 0 {
-				node := nodes.Items[0]
-				if node.Spec.Unschedulable {
-					// Node is currently unschedulable. We should reassign the floating IP elsewhere.
-					needsAssign = true
-				}
-				if val, hasLabel := node.Labels[r.FloatingIP.Label]; hasLabel && val != addr {
-					// Node's label is pointing at a different IP. We should reassign the floating IP elsewhere.
-					needsAssign = true
-				} else if !hasLabel && !node.Spec.Unschedulable {
-					// Node doesn't have the label, but should.
-					chosenNode = &node
-				}
-			}
+		if fip.Type != hcloud.FloatingIPTypeIPv4 {
+			// ponytail: IPv6 is skipped, its address is not a valid label value. Supporting it needs an encoding
+			// for the label and a setup Job that picks an address from the /64.
+			log.V(1).Info("skipping non-IPv4 floating IP", "ip", fip.IP.String())
+			continue
 		}
-		// If this floating IP needs to be reassigned, and we don't already have a chosen Node, then we search for one.
-		if needsAssign && chosenNode == nil {
-			log.V(1).Info("searching for candidates for floating IP assignment", "ip", addr)
-			var nodes corev1.NodeList
-			var opts []client.ListOption
-			if r.nodeSelector != nil {
-				opts = append(opts, client.MatchingLabelsSelector{Selector: r.nodeSelector})
-			}
-			if err := r.List(ctx, &nodes, opts...); err != nil {
-				return err
-			}
-			var candidates []*corev1.Node
-			for idx, node := range nodes.Items {
-				unschedulable := node.Spec.Unschedulable
-
-				for _, condition := range node.Status.Conditions {
-					if condition.Type == corev1.NodeReady && condition.Status != corev1.ConditionTrue {
-						unschedulable = true
-						break
-					}
-				}
-
-				if unschedulable {
-					continue
-				}
-
-				if node.Labels[r.FloatingIP.Label] == addr {
-					// We've found a schedulable Node that is already requesting this floating IP. Automatic winner.
-					chosenNode = &nodes.Items[idx]
-					break
-				}
-				if _, ok := node.Labels[r.FloatingIP.Label]; !ok {
-					// This Node doesn't already have a label, it's a candidate.
-					log.V(1).Info("found candidate", "ip", addr, "node", node.Name)
-					candidates = append(candidates, &nodes.Items[idx])
-				}
-			}
-			if len(candidates) > 0 {
-				if chosenNode == nil {
-					// If there's multiple candidates, just pick the first one arbitrarily.
-					chosenNode = candidates[0]
-				}
-			} else {
-				log.Info("no Nodes found for floating IP assignment", "ip", addr)
-			}
+		// One broken floating IP must not block the others.
+		if err := r.reconcileFloatingIP(ctx, fip, taken); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", fip.IP.String(), err))
 		}
-		if needsAssign && chosenNode != nil {
-			// Floating IP needs reassignment, and a suitable Node for assignment was found. Do assignment now.
-			err := r.assignFloatingIP(ctx, chosenNode, fip)
-			if err != nil {
-				return err
-			}
-		}
-		if chosenNode != nil {
-			// Make sure chosen Node has the label.
-			if _, ok := chosenNode.Labels[r.FloatingIP.Label]; !ok {
-				err := r.setNodeLabel(ctx, chosenNode, addr)
-				if err != nil {
-					return err
-				}
-			}
+	}
+	return utilerrors.NewAggregate(errs)
+}
 
-			// Make sure no other Node has the label.
-			var nodes corev1.NodeList
-			err := r.List(ctx, &nodes, client.MatchingLabels{r.FloatingIP.Label: addr})
-			if err != nil {
-				return err
-			}
-			for _, node := range nodes.Items {
-				matches := node.Name != chosenNode.Name
-				if matches && r.nodeSelector != nil {
-					matches = r.nodeSelector.Matches(labels.Set(node.Labels))
-				}
-				if !matches {
-					continue
-				}
-				err := r.setNodeLabel(ctx, &node, "")
-				if err != nil {
-					return err
-				}
+func (r *Reconciler) reconcileFloatingIP(ctx context.Context, fip *hcloud.FloatingIP, taken map[string]bool) error {
+	addr := fip.IP.String()
+	var chosenNode *corev1.Node
+	// The floating IP is automatically assumed to need assignment, if it's not already assigned.
+	needsAssign := fip.Server == nil
+	if fip.Server != nil {
+		node, err := r.nodeForServer(ctx, fip.Server.ID)
+		if err != nil {
+			return err
+		}
+		// A Node outside the node selector is treated like any other hcloud server: the assignment is left alone.
+		if node != nil && (r.nodeSelector == nil || r.nodeSelector.Matches(labels.Set(node.Labels))) {
+			val, hasLabel := node.Labels[r.FloatingIP.Label]
+			if node.Spec.Unschedulable || (hasLabel && val != addr) || (!hasLabel && taken[node.Name]) {
+				// Node is cordoned or holds a different IP. We should reassign the floating IP elsewhere.
+				needsAssign = true
+			} else if !hasLabel {
+				// Node doesn't have the label, but should.
+				chosenNode = node
 			}
 		}
 	}
+	// If this floating IP needs to be reassigned, and we don't already have a chosen Node, then we search for one.
+	if needsAssign && chosenNode == nil {
+		log.V(1).Info("searching for candidates for floating IP assignment", "ip", addr)
+		var nodes corev1.NodeList
+		var opts []client.ListOption
+		if r.nodeSelector != nil {
+			opts = append(opts, client.MatchingLabelsSelector{Selector: r.nodeSelector})
+		}
+		if err := r.List(ctx, &nodes, opts...); err != nil {
+			return err
+		}
+		var candidates []*corev1.Node
+		for idx := range nodes.Items {
+			node := &nodes.Items[idx]
+			if !usable(node) || taken[node.Name] {
+				continue
+			}
+			if node.Labels[r.FloatingIP.Label] == addr {
+				// We've found a usable Node that is already requesting this floating IP. Automatic winner.
+				chosenNode = node
+				break
+			}
+			if _, ok := node.Labels[r.FloatingIP.Label]; !ok {
+				if _, err := getNodeServerID(node); err != nil {
+					continue
+				}
+				// This Node doesn't already have a label, it's a candidate.
+				log.V(1).Info("found candidate", "ip", addr, "node", node.Name)
+				candidates = append(candidates, node)
+			}
+		}
+		if chosenNode == nil && len(candidates) > 0 {
+			// If there's multiple candidates, just pick the first one arbitrarily.
+			chosenNode = candidates[0]
+		}
+		if chosenNode == nil {
+			log.Info("no Nodes found for floating IP assignment", "ip", addr)
+		}
+	}
+	if chosenNode == nil {
+		return nil
+	}
+	taken[chosenNode.Name] = true
+	if needsAssign {
+		// Floating IP needs reassignment, and a suitable Node for assignment was found. Do assignment now.
+		if err := r.assignFloatingIP(ctx, chosenNode, fip); err != nil {
+			return err
+		}
+	}
+	// Make sure chosen Node has the label.
+	if _, ok := chosenNode.Labels[r.FloatingIP.Label]; !ok {
+		if err := r.setNodeLabel(ctx, chosenNode, addr); err != nil {
+			return err
+		}
+	}
 
+	// Make sure no other Node has the label.
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes, client.MatchingLabels{r.FloatingIP.Label: addr}); err != nil {
+		return err
+	}
+	for idx := range nodes.Items {
+		node := &nodes.Items[idx]
+		if node.Name == chosenNode.Name {
+			continue
+		}
+		if r.nodeSelector != nil && !r.nodeSelector.Matches(labels.Set(node.Labels)) {
+			continue
+		}
+		if err := r.setNodeLabel(ctx, node, ""); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// nodeForServer returns the Node backed by the given hcloud server, or nil if there is none in this cluster.
+func (r *Reconciler) nodeForServer(ctx context.Context, serverID int) (*corev1.Node, error) {
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes, client.MatchingFields{"spec.hcloudID": strconv.Itoa(serverID)}); err != nil {
+		return nil, err
+	}
+	for idx := range nodes.Items {
+		// The index already guarantees the match. Checking again keeps this correct with clients that ignore field
+		// selectors, such as the fake client in tests.
+		if id, _ := getNodeServerID(&nodes.Items[idx]); id == serverID {
+			return &nodes.Items[idx], nil
+		}
+	}
+	return nil, nil
 }
 
 func (r *Reconciler) setNodeLabel(ctx context.Context, node *corev1.Node, fip string) error {
 	patch := client.MergeFrom(node.DeepCopy())
 	if fip != "" {
 		log.Info("updating Node label", "node", node.Name, "label", r.Config.FloatingIP.Label, "value", fip)
+		if node.Labels == nil {
+			node.Labels = map[string]string{}
+		}
 		node.Labels[r.FloatingIP.Label] = fip
 	} else {
 		log.Info("removing Node label", "node", node.Name, "label", r.Config.FloatingIP.Label)
@@ -212,26 +250,14 @@ func (r *Reconciler) setNodeLabel(ctx context.Context, node *corev1.Node, fip st
 }
 
 func (r *Reconciler) getFloatingIPs(ctx context.Context) ([]*hcloud.FloatingIP, error) {
-	var fips []*hcloud.FloatingIP
-	page := 1
-	lastPage := 2
-	for page < lastPage {
-		if err := r.limit.Wait(ctx); err != nil {
-			return nil, err
-		}
-
-		fipPage, resp, err := r.HCloud.FloatingIP.List(ctx,
-			hcloud.FloatingIPListOpts{ListOpts: hcloud.ListOpts{Page: page, LabelSelector: r.FloatingIP.Selector}})
-		if err != nil {
-			log.Error(err, "error listing floating IPs")
-			return nil, err
-		}
-
-		for _, fip := range fipPage {
-			fips = append(fips, fip)
-		}
-		page = resp.Meta.Pagination.Page + 1
-		lastPage = resp.Meta.Pagination.LastPage
+	if err := r.limit.Wait(ctx); err != nil {
+		return nil, err
+	}
+	fips, err := r.HCloud.FloatingIP.AllWithOpts(ctx,
+		hcloud.FloatingIPListOpts{ListOpts: hcloud.ListOpts{LabelSelector: r.FloatingIP.Selector}})
+	if err != nil {
+		log.Error(err, "error listing floating IPs")
+		return nil, err
 	}
 	log.V(1).Info("refreshed floating IP list", "selector", r.FloatingIP.Selector, "count", len(fips))
 	return fips, nil
@@ -239,6 +265,9 @@ func (r *Reconciler) getFloatingIPs(ctx context.Context) ([]*hcloud.FloatingIP, 
 
 func (r *Reconciler) assignFloatingIP(ctx context.Context, node *corev1.Node, fip *hcloud.FloatingIP) error {
 	serverID, err := getNodeServerID(node)
+	if err != nil {
+		return err
+	}
 
 	if err := r.limit.Wait(ctx); err != nil {
 		return err
@@ -260,6 +289,7 @@ func (r *Reconciler) waitForAction(ctx context.Context, action *hcloud.Action, e
 		_, errCh := r.HCloud.Action.WatchProgress(ctx, action)
 		select {
 		case <-ctx.Done():
+			err = ctx.Err()
 		case err = <-errCh:
 		}
 	}
@@ -268,7 +298,7 @@ func (r *Reconciler) waitForAction(ctx context.Context, action *hcloud.Action, e
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.work = make(chan int)
+	r.work = make(chan int, 1)
 	r.limit = flowcontrol.NewTokenBucketRateLimiter(1, 3)
 	r.recorder = mgr.GetEventRecorderFor("fipassign")
 
@@ -276,6 +306,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return errors.New("floating IP selector not specified, refusing to start")
 	} else {
 		log.Info("watching floating IPs with selector", "selector", r.FloatingIP.Selector)
+	}
+	if r.FloatingIP.Label == "" {
+		return errors.New("floating IP label not specified, refusing to start")
 	}
 
 	if r.FloatingIP.NodeSelector != nil {
@@ -295,17 +328,6 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 			case <-ctx.Done():
 				return nil
 			}
-			// Consume any redundant work requests.
-			done := false
-			for !done {
-				select {
-				case <-r.work:
-				case <-ctx.Done():
-					return nil
-				default:
-					done = true
-				}
-			}
 			err := r.reconcileFloatingIPs(ctx)
 			if err != nil {
 				log.Error(err, "error reconciling floating IPs")
@@ -322,7 +344,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	log.Info("polling floating IPs", "interval", interval.String())
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		wait.JitterUntilWithContext(ctx, func(ctx context.Context) {
-			r.work <- 0
+			r.trigger()
 		}, interval, 0.5, true)
 		return nil
 	})); err != nil {

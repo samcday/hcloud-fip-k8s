@@ -14,7 +14,11 @@ Each matching floating IP is assigned to a random Node if it is either:
 2. assigned to a matching *unschedulable* Node
 3. assigned to a matching Node which has a differing label
 
-The chosen random Node must not already have a label, and must be *schedulable*. The chosen node will be labelled immediately after the floating IP is assigned.
+A floating IP assigned to a Node outside the node selector, or to a server that is not a Node of this cluster, is left alone.
+
+Only IPv4 floating IPs are managed, IPv6 ones are skipped.
+
+The chosen random Node must not already have a label, and must be *schedulable* and *Ready*. The chosen node will be labelled immediately after the floating IP is assigned.
 
 If the floating IP cannot be assigned to a suitable Node, no assignment takes place.
 
